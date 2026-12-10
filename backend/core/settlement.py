@@ -35,7 +35,19 @@ async def fetch_polymarket_resolution(market_id: str, event_slug: Optional[str] 
                     event = events[0] if isinstance(events, list) else events
                     markets = event.get("markets", [])
                     if markets:
-                        return _parse_market_resolution(markets[0])
+                        target_id = str(market_id or "").strip()
+                        if target_id:
+                            for m in markets:
+                                if (
+                                    str(m.get("id", "")) == target_id
+                                    or str(m.get("conditionId", "")) == target_id
+                                    or str(m.get("slug", "")) == target_id
+                                ):
+                                    return _parse_market_resolution(m)
+                        if len(markets) == 1 and not target_id:
+                            return _parse_market_resolution(markets[0])
+                        if len(markets) == 1 and not markets[0].get("id"):
+                            return _parse_market_resolution(markets[0])
 
             # Fallback: try market ID directly
             url = f"https://gamma-api.polymarket.com/markets/{market_id}"
@@ -137,16 +149,19 @@ def calculate_pnl(trade: Trade, settlement_value: float) -> float:
     elif direction == "down":
         direction = "no"
 
-    if direction == "yes":
-        if settlement_value == 1.0:
-            pnl = trade.size * (1.0 - trade.entry_price)
-        else:
-            pnl = -trade.size * trade.entry_price
-    else:  # NO / DOWN position
-        if settlement_value == 0.0:
-            pnl = trade.size * (1.0 - trade.entry_price)
-        else:
-            pnl = -trade.size * trade.entry_price
+    entry_price = float(trade.entry_price or 0.0)
+    stake_usd = float(trade.size or 0.0)
+    if entry_price <= 0.0 or stake_usd <= 0.0:
+        return 0.0
+
+    shares = stake_usd / entry_price
+    won = (direction == "yes" and settlement_value == 1.0) or (
+        direction != "yes" and settlement_value == 0.0
+    )
+    if won:
+        pnl = shares * (1.0 - entry_price)
+    else:
+        pnl = -stake_usd
 
     return round(pnl, 2)
 
@@ -273,7 +288,10 @@ async def settle_pending_trades(db: Session) -> List[Trade]:
                 if trade.signal_id:
                     linked_signal = db.query(Signal).filter(Signal.id == trade.signal_id).first()
                     if linked_signal:
-                        actual_outcome = "up" if settlement_value == 1.0 else "down"
+                        if linked_signal.direction in ("yes", "no"):
+                            actual_outcome = "yes" if settlement_value == 1.0 else "no"
+                        else:
+                            actual_outcome = "up" if settlement_value == 1.0 else "down"
                         linked_signal.actual_outcome = actual_outcome
                         linked_signal.outcome_correct = (linked_signal.direction == actual_outcome)
                         linked_signal.settlement_value = settlement_value
