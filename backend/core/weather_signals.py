@@ -54,7 +54,7 @@ async def generate_weather_signal(market: WeatherMarket) -> Optional[WeatherTrad
     - Compare to market price to find edge
     - Size using Kelly criterion
     """
-    forecast = await fetch_ensemble_forecast(market.city_key, market.target_date)
+    forecast = await fetch_ensemble_forecast(market.city_key, market.target_date, platform=market.platform)
     if not forecast or not forecast.member_highs:
         return None
 

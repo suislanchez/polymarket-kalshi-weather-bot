@@ -2,56 +2,145 @@
 import httpx
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from typing import Dict, List, Optional
+import re
 import statistics
 import time
 
 logger = logging.getLogger("trading_bot")
 
-# City configurations with lat/lon and NWS station identifiers
+# City configurations with per-venue settlement stations and day boundaries.
+# Kalshi settles on The Weather Company report for the named NWS Climate Report
+# station, whose climate day is local standard time year-round (Etc/GMT offsets).
+# Polymarket settles on the station's local calendar day, including DST.
 CITY_CONFIG: Dict[str, dict] = {
     "nyc": {
         "name": "New York City",
-        "lat": 40.7128,
-        "lon": -74.0060,
-        "nws_station": "KNYC",
-        "nws_office": "OKX",
-        "nws_gridpoint": "OKX/33,37",
+        "stations": {
+            "kalshi": {
+                "station": "KNYC",
+                "lat": 40.7789,
+                "lon": -73.9692,
+                "timezone": "Etc/GMT+5",
+                "nws_office": "OKX",
+                "nws_gridpoint": "OKX/33,37",
+            },
+            "polymarket": {
+                "station": "KLGA",
+                "lat": 40.7769,
+                "lon": -73.8740,
+                "timezone": "America/New_York",
+            },
+        },
     },
     "chicago": {
         "name": "Chicago",
-        "lat": 41.8781,
-        "lon": -87.6298,
-        "nws_station": "KORD",
-        "nws_office": "LOT",
-        "nws_gridpoint": "LOT/75,72",
+        "stations": {
+            "kalshi": {
+                "station": "KMDW",
+                "lat": 41.7868,
+                "lon": -87.7522,
+                "timezone": "Etc/GMT+6",
+                "nws_office": "LOT",
+                "nws_gridpoint": "LOT/75,72",
+            },
+            "polymarket": {
+                "station": "KORD",
+                "lat": 41.9742,
+                "lon": -87.9073,
+                "timezone": "America/Chicago",
+            },
+        },
     },
     "miami": {
         "name": "Miami",
-        "lat": 25.7617,
-        "lon": -80.1918,
-        "nws_station": "KMIA",
-        "nws_office": "MFL",
-        "nws_gridpoint": "MFL/75,53",
+        "stations": {
+            "kalshi": {
+                "station": "KMIA",
+                "lat": 25.7932,
+                "lon": -80.2906,
+                "timezone": "Etc/GMT+5",
+                "nws_office": "MFL",
+                "nws_gridpoint": "MFL/75,53",
+            },
+            "polymarket": {
+                "station": "KMIA",
+                "lat": 25.7932,
+                "lon": -80.2906,
+                "timezone": "America/New_York",
+            },
+        },
     },
     "los_angeles": {
         "name": "Los Angeles",
-        "lat": 34.0522,
-        "lon": -118.2437,
-        "nws_station": "KLAX",
-        "nws_office": "LOX",
-        "nws_gridpoint": "LOX/154,44",
+        "stations": {
+            "kalshi": {
+                "station": "KLAX",
+                "lat": 33.9425,
+                "lon": -118.4081,
+                "timezone": "Etc/GMT+8",
+                "nws_office": "LOX",
+                "nws_gridpoint": "LOX/154,44",
+            },
+            "polymarket": {
+                "station": "KLAX",
+                "lat": 33.9425,
+                "lon": -118.4081,
+                "timezone": "America/Los_Angeles",
+            },
+        },
     },
     "denver": {
         "name": "Denver",
-        "lat": 39.7392,
-        "lon": -104.9903,
-        "nws_station": "KDEN",
-        "nws_office": "BOU",
-        "nws_gridpoint": "BOU/62,60",
+        "stations": {
+            "kalshi": {
+                "station": "KDEN",
+                "lat": 39.8561,
+                "lon": -104.6737,
+                "timezone": "Etc/GMT+7",
+                "nws_office": "BOU",
+                "nws_gridpoint": "BOU/62,60",
+            },
+            "polymarket": {
+                "station": "KDEN",
+                "lat": 39.8561,
+                "lon": -104.6737,
+                "timezone": "America/Denver",
+            },
+        },
     },
 }
+
+DEFAULT_PLATFORM = "kalshi"
+
+
+def _station_config(city_key: str, platform: Optional[str] = None) -> dict:
+    """Return the settlement station config for a city and venue."""
+    stations = CITY_CONFIG[city_key]["stations"]
+    return stations.get((platform or DEFAULT_PLATFORM).lower(), stations[DEFAULT_PLATFORM])
+
+
+def _local_day_bounds_utc(target_date: date, tz_name: str) -> tuple:
+    """Convert a station-local calendar day into naive UTC start/end bounds."""
+    offset_match = re.match(r"^Etc/GMT([+-])(\d+)$", tz_name)
+    if offset_match:
+        sign, hours = offset_match.groups()
+        offset = timedelta(hours=int(hours) * (-1 if sign == "+" else 1))
+        start = datetime.combine(target_date, datetime.min.time()) - offset
+        end = datetime.combine(target_date + timedelta(days=1), datetime.min.time()) - offset
+        return start, end
+
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(tz_name)
+        start = datetime.combine(target_date, datetime.min.time(), tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
+        end = datetime.combine(target_date + timedelta(days=1), datetime.min.time(), tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
+        return start, end
+    except Exception:
+        start = datetime.combine(target_date, datetime.min.time())
+        end = datetime.combine(target_date + timedelta(days=1), datetime.min.time())
+        return start, end
 
 
 @dataclass
@@ -120,10 +209,15 @@ def _celsius_to_fahrenheit(c: float) -> float:
     return c * 9.0 / 5.0 + 32.0
 
 
-async def fetch_ensemble_forecast(city_key: str, target_date: Optional[date] = None) -> Optional[EnsembleForecast]:
+async def fetch_ensemble_forecast(
+    city_key: str,
+    target_date: Optional[date] = None,
+    platform: Optional[str] = None,
+) -> Optional[EnsembleForecast]:
     """
     Fetch ensemble forecast from Open-Meteo Ensemble API (free, 31-member GFS).
-    Returns per-member daily max/min temperatures in Fahrenheit.
+    Returns per-member daily max/min temperatures in Fahrenheit, aggregated over
+    the settlement station's climate day for the requested venue.
     """
     if city_key not in CITY_CONFIG:
         logger.warning(f"Unknown city key: {city_key}")
@@ -132,7 +226,8 @@ async def fetch_ensemble_forecast(city_key: str, target_date: Optional[date] = N
     if target_date is None:
         target_date = date.today()
 
-    cache_key = f"{city_key}_{target_date.isoformat()}"
+    venue = (platform or DEFAULT_PLATFORM).lower()
+    cache_key = f"{city_key}_{venue}_{target_date.isoformat()}"
     now = time.time()
     if cache_key in _forecast_cache:
         cached_time, cached_forecast = _forecast_cache[cache_key]
@@ -140,15 +235,17 @@ async def fetch_ensemble_forecast(city_key: str, target_date: Optional[date] = N
             return cached_forecast
 
     city = CITY_CONFIG[city_key]
+    station = _station_config(city_key, venue)
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             # Open-Meteo Ensemble API — GFS ensemble with 31 members
             params = {
-                "latitude": city["lat"],
-                "longitude": city["lon"],
+                "latitude": station["lat"],
+                "longitude": station["lon"],
                 "daily": "temperature_2m_max,temperature_2m_min",
                 "temperature_unit": "fahrenheit",
+                "timezone": station["timezone"],
                 "start_date": target_date.isoformat(),
                 "end_date": target_date.isoformat(),
                 "models": "gfs_seamless",
@@ -204,7 +301,11 @@ async def fetch_ensemble_forecast(city_key: str, target_date: Optional[date] = N
         return None
 
 
-async def fetch_nws_observed_temperature(city_key: str, target_date: Optional[date] = None) -> Optional[Dict[str, float]]:
+async def fetch_nws_observed_temperature(
+    city_key: str,
+    target_date: Optional[date] = None,
+    platform: Optional[str] = None,
+) -> Optional[Dict[str, float]]:
     """
     Fetch observed temperature from NWS API for settlement.
     Returns dict with 'high' and 'low' in Fahrenheit, or None if not available.
@@ -212,20 +313,22 @@ async def fetch_nws_observed_temperature(city_key: str, target_date: Optional[da
     if city_key not in CITY_CONFIG:
         return None
 
-    city = CITY_CONFIG[city_key]
     if target_date is None:
         target_date = date.today()
+
+    station_config = _station_config(city_key, platform)
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             # NWS observations endpoint
-            station = city["nws_station"]
+            station = station_config["station"]
             url = f"https://api.weather.gov/stations/{station}/observations"
             headers = {"User-Agent": "(trading-bot, contact@example.com)"}
 
-            # Get observations for the target date
-            start = datetime.combine(target_date, datetime.min.time()).isoformat() + "Z"
-            end = datetime.combine(target_date + timedelta(days=1), datetime.min.time()).isoformat() + "Z"
+            # Get observations for the station-local target date
+            start_dt, end_dt = _local_day_bounds_utc(target_date, station_config["timezone"])
+            start = start_dt.isoformat() + "Z"
+            end = end_dt.isoformat() + "Z"
 
             response = await client.get(url, params={"start": start, "end": end}, headers=headers)
             response.raise_for_status()
